@@ -169,12 +169,12 @@ static void invalidateBleReadCache() {
   sdBleReadCache.path[0]=0;
 }
 static uint8_t readWavChunk(const char* logical,uint32_t offset,
-    uint32_t& total,uint8_t* bytes,size_t& size) {
+    uint32_t& total,uint8_t* bytes,size_t& size,size_t capacity=480u) {
   sdBleReadFailureStep=0;
   sdBleReadFailureErrno=0;
   ++sdBleReadRequests;
   sdBleReadLastRequestedOffset=offset;
-  if (!safeWavPath(logical) || !bytes) return BAD_COMMAND;
+  if (!safeWavPath(logical) || !bytes || !capacity || capacity>480u) return BAD_COMMAND;
   OdysseySdGuard guard;
   if (!guard || !storageReady()) {
     invalidateBleReadCache();
@@ -189,7 +189,7 @@ static uint8_t readWavChunk(const char* logical,uint32_t offset,
       uint64_t(offset)<uint64_t(cache.start)+cache.used) {
     total=cache.total;
     const uint32_t available=cache.used-(offset-cache.start);
-    size=std::min(size_t(480),size_t(available));
+    size=std::min(capacity,size_t(available));
     memcpy(bytes,cache.bytes+(offset-cache.start),size);
     patchVirtualWavHeader(bytes,size,offset,total);
     ++sdBleReadCacheHits;
@@ -291,12 +291,34 @@ static uint8_t readWavChunk(const char* logical,uint32_t offset,
   sdBleReadCache.valid=true;
   ++sdBleReadDiskFills;
   const uint32_t available=uint32_t(want)-(offset-base);
-  size=std::min(size_t(480),size_t(available));
+  size=std::min(capacity,size_t(available));
   memcpy(bytes,sdBleReadCache.bytes+(offset-base),size);
   patchVirtualWavHeader(bytes,size,offset,total);
   sdBleReadLastOkOffset=offset+uint32_t(size);
   return OK;
 }
+
+#if SYNAP_C3_SD_COMPRESSED_SYNC
+// Pack PCM across a cache boundary without growing the 4 KiB cache. Each
+// bounded read releases its file and SD guard before the next one begins.
+// Op4 repairs and op31 windows must use the SAME packet boundaries; otherwise
+// a repair could overlap a later notification already retained by the phone.
+static uint8_t readWavPacket(const char* path,uint32_t offset,
+    uint32_t& total,uint8_t* bytes,size_t& size) {
+  uint8_t error=readWavChunk(path,offset,total,bytes,size);
+  if (error!=OK || !size || size>=480u || uint64_t(offset)+size>=total) return error;
+  const size_t prefix=size;
+  uint32_t tailTotal=0;
+  size_t tailSize=0;
+  error=readWavChunk(path,offset+uint32_t(prefix),tailTotal,bytes+prefix,tailSize,480u-prefix);
+  if (error!=OK || tailTotal!=total || !tailSize) {
+    size=0; // Never publish a partial packet after a failed second cache fill.
+    return error!=OK?error:uint8_t(FILE_UNAVAILABLE);
+  }
+  size=prefix+tailSize;
+  return OK;
+}
+#endif
 
 static uint8_t readSelected(const char* requestedPath,uint32_t offset,
     uint32_t& total,uint8_t* bytes,size_t& size) {
@@ -311,7 +333,11 @@ static uint8_t readSelected(const char* requestedPath,uint32_t offset,
     }
     if (!safeWavPath(requestedPath)) return BAD_COMMAND;
     if (offset==0) Serial.printf("[SD] transfer begin path=%s\\n",requestedPath);
+#if SYNAP_C3_SD_COMPRESSED_SYNC
+    return readWavPacket(requestedPath,offset,total,bytes,size);
+#else
     return readWavChunk(requestedPath,offset,total,bytes,size);
+#endif
   }
   // Preserve legacy selected-file or RAM-backed catalogue semantics.
   if (!selectedPath[0]) {
@@ -321,7 +347,11 @@ static uint8_t readSelected(const char* requestedPath,uint32_t offset,
     memcpy(bytes,catalogueBuffer.c_str()+offset,size);
     return OK;
   }
+#if SYNAP_C3_SD_COMPRESSED_SYNC
+  return readWavPacket(selectedPath,offset,total,bytes,size);
+#else
   return readWavChunk(selectedPath,offset,total,bytes,size);
+#endif
 }
 
 static uint8_t catalogue(uint32_t& total) {
@@ -594,6 +624,11 @@ static void streamSdWindow(const Request& request) {
   const uint8_t paceMs=adaptive?std::max(uint8_t(8),std::min(uint8_t(15),request.paceMs))
     :uint8_t(fast?15u:20u);
   const TickType_t pacing=pdMS_TO_TICKS(paceMs);
+  // SD-specific PCM can do the next read during the pacing interval. Measure
+  // from the previous notify's RETURN so a slow notify or disk read never
+  // causes catch-up bursts. Legacy tracks/opcodes retain their timing.
+  const bool overlapReads=SYNAP_C3_SD_COMPRESSED_SYNC && adaptive;
+  TickType_t lastNotify=0;
   for (uint8_t n=0;n<credits;++n) {
     if (request.connection!=connectionGeneration.load() || !deviceConnected.load() ||
         streamingEnabled.load() || odysseyRecording.load() || OdysseyWifi::busy() ||
@@ -618,9 +653,19 @@ static void streamSdWindow(const Request& request) {
       return;
     }
     fullSize=total;
+    if (overlapReads && n) {
+      const TickType_t elapsed=xTaskGetTickCount()-lastNotify;
+      if (elapsed<pacing) vTaskDelay(pacing-elapsed);
+    }
+    // Reading or waiting may have yielded to recording, OTA, sleep or a new
+    // connection. Do not publish old file bytes after ownership changes.
+    if (request.connection!=connectionGeneration.load() || !deviceConnected.load() ||
+        streamingEnabled.load() || odysseyRecording.load() || OdysseyWifi::busy() ||
+        otaBusy() || sleepPending) return;
     // An ATT notification is not an ACK. The receiver checks offsets, can
     // resume missing windows, and verifies the final file before import.
     notifySdWindow(request,1,OK,fullSize,offset,chunk,length);
+    if (overlapReads) lastNotify=xTaskGetTickCount();
     offset+=uint32_t(length);
     // Keep END even for a full credit grant: the phone can finish early
     // after contiguous delivery, but if one packet is lost the END lets it
@@ -628,8 +673,7 @@ static void streamSdWindow(const Request& request) {
     if (offset>=fullSize) break;
     // SD-specific compact PCM windows already wait once before END below.
     // Do not add a second idle interval after the last granted data packet.
-    if (!(SYNAP_C3_SD_COMPRESSED_SYNC && adaptive && n+1u==credits))
-      vTaskDelay(pacing);
+    if (!overlapReads) vTaskDelay(pacing);
   }
   // End packet closes the credit window. Never delete/modify the SD source.
   if (request.connection==connectionGeneration.load() && deviceConnected.load()) {
